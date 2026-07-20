@@ -1,0 +1,244 @@
+"""Artifact templating engine (A.4) — pure stdlib.
+
+One dumb renderer + a family of thin, atomic writers for the artifacts a provisioned box needs: an
+`.env`, a systemd `--user` unit, a `.desktop` launcher. The engine RETURNS rendered text; a separate
+writer does the filesystem side (so the wizard can diff/preview before committing).
+
+Three properties are load-bearing:
+
+  1. BOOT-SAFETY IS STRUCTURAL, not remembered (render_unit). The renderer simply does NOT expose the
+     systemd shapes that can block boot on a remote host — no `Type=` parameter (hardcoded `simple`), no
+     `Requires=` (remote deps can only be Wants=/After=), no `ExecStartPre` (no remote probe before
+     start). The Tier-0 boot-network SOP moves from "obey the rule" to "the API can't express the
+     violation." The one thing the engine cannot police is the CONTENT of ExecStart (a caller could
+     smuggle a remote-wait loop inside it) — for a `--user` `Type=simple` unit that is a self-hang of
+     one service, not a boot-block, but the contract forbids it: the sanctioned re-resolve is the in-app
+     async probe, never an ExecStart loop.
+
+  2. ATOMIC + MODE-SAFE WRITES (write_atomic). Temp file created ALREADY at the target mode (never a
+     world-readable window for a secret/.env), temp lives in the TARGET'S directory (same-fs atomic
+     rename), and an identical existing file is a no-op (idempotent re-provisioning).
+
+  3. SECRETS ARE NEVER TEMPLATED. Templates carry `${PLACEHOLDERS}`, never resolved hosts/tokens; the
+     A.5 engine mints/reconciles secrets and the caller writes them via the 0600 `.env` writer here.
+
+App-agnostic by construction — no app names, no install-specific constants. Every variable arrives from
+the caller's mapping (portability SOP: no bare constants in shared code).
+"""
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from pathlib import Path
+from string import Template
+
+__all__ = [
+    "render",
+    "write_atomic",
+    "render_env",
+    "write_env",
+    "render_unit",
+    "write_unit",
+    "render_desktop",
+    "write_desktop",
+]
+
+
+# --------------------------------------------------------------------------------------------------- #
+# Core: dumb substitution + atomic write
+# --------------------------------------------------------------------------------------------------- #
+
+def render(template: str, mapping: dict[str, str], *, strict: bool = True) -> str:
+    """Substitute ${NAME} / $NAME from `mapping` via string.Template.
+
+    strict=True (default) → substitute(): a placeholder with no key raises KeyError (never a silent
+    blank — a blank host/token ships a broken unit). ⚠ A LITERAL '$' in the body — systemd
+    '$XDG_RUNTIME_DIR', shell '${HOME}', '$()' — MUST be written '$$' (string.Template's own escape) or
+    it is read as a placeholder and raises (hole H1). Say so in every template-author contract.
+
+    strict=False → safe_substitute(): unknown placeholders are left verbatim (partial / preview render).
+
+    NOTE: the dedicated render_env/render_unit/render_desktop below do NOT go through Template — they emit
+    caller strings verbatim — so a literal '$' in an ExecStart passed to render_unit needs no escaping.
+    The '$$' rule applies only when you drive this generic render() with a hand-written template body.
+    """
+    t = Template(template)
+    return t.substitute(mapping) if strict else t.safe_substitute(mapping)
+
+
+def write_atomic(path: str, content: str | bytes, *, mode: int = 0o644) -> bool:
+    """Write `content` to `path` via temp-file + atomic rename. Returns True if the file changed, False
+    if byte-identical (idempotent no-op — a re-run leaves an unchanged file untouched: no mtime churn,
+    no spurious diff).
+
+    Hardening (hole H2):
+      - the temp file is created at 0600 by mkstemp then set to `mode` BEFORE any content is written, so
+        a secret (mode=0o600) is never briefly world-readable (the post-rename-chmod 0644-leak class).
+      - the temp is created IN THE TARGET'S DIRECTORY so os.replace() is a same-filesystem atomic rename
+        (cross-fs it silently degrades to a non-atomic copy, or raises EXDEV).
+    """
+    p = Path(path)
+    new = content.encode("utf-8") if isinstance(content, str) else content
+    try:
+        if p.read_bytes() == new:
+            return False  # identical — don't touch the file at all
+    except OSError:
+        pass  # absent / unreadable → fall through and write
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)  # mkstemp gives 0600; set exact bits (umask-independent) before writing
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())  # content on disk before the rename → never a half-written artifact
+        os.replace(tmp, str(p))  # atomic within one filesystem
+        return True
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --------------------------------------------------------------------------------------------------- #
+# .env writer
+# --------------------------------------------------------------------------------------------------- #
+
+# Values matching this are safe to emit bare (no dotenv-special char): tokens [A-Za-z0-9_-], IPs, ports,
+# provider enums, plain URLs. Anything else (space, '#', quote, '$', …) gets quoted below.
+_ENV_BARE_OK = re.compile(r"^[A-Za-z0-9_.:/@+=-]*$")
+
+
+def _quote_env_value(v: str) -> str:
+    """Quote a value for python-dotenv (voice-agent's config.py reads .env via load_dotenv) — hole H3.
+
+    Newlines are REJECTED (a raw '\\n' breaks the KEY=value line and orphans the rest of the file).
+    Otherwise: bare when safe; else SINGLE-quoted — python-dotenv treats a single-quoted value literally
+    (no ${VAR} interpolation, no escape decoding), which cleanly covers spaces ("EMEET …" device names),
+    '#', '=', and '$'. The rare value containing a single quote falls back to double-quotes with '\\' and
+    '"' escaped (double-quoted dotenv values DO interpolate '${VAR}', but the satellite key set —
+    tokens/IPs/ports/URLs/device-names — never contains '$')."""
+    if "\n" in v or "\r" in v:
+        raise ValueError("env value contains a newline — would break the KEY=value line")
+    if _ENV_BARE_OK.match(v):
+        return v
+    if "'" not in v:
+        return "'" + v + "'"
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def render_env(pairs: dict[str, str | None]) -> str:
+    """KEY=value lines, keys SORTED for a deterministic (idempotent-diff) file. A None or empty-string
+    value is OMITTED entirely — the portability SOP's 'unset = historical no-op': a bare 'KEY=' reads
+    back as empty-string (a set-but-empty override), NOT as absent, which is a different, wrong meaning.
+    Values are quoted per _quote_env_value (H3)."""
+    lines = [f"{k}={_quote_env_value(str(pairs[k]))}"
+             for k in sorted(pairs)
+             if pairs[k] is not None and pairs[k] != ""]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def write_env(path: str, pairs: dict[str, str | None]) -> bool:
+    """Write an .env at 0600 (it carries tokens) via the atomic writer."""
+    return write_atomic(path, render_env(pairs), mode=0o600)
+
+
+# --------------------------------------------------------------------------------------------------- #
+# systemd --user unit writer — the boot-safety chokepoint
+# --------------------------------------------------------------------------------------------------- #
+
+_RESTART_VALUES = {"no", "on-failure", "on-abnormal", "on-success", "always"}
+# Bounded start-timeout ceiling (chokepoint-2): even though a Type=simple unit is "started" at fork and
+# never blocks boot, a bounded TimeoutStartSec caps the blast radius of any future unit shape.
+_MAX_TIMEOUT_START_SEC = 30
+
+
+def render_unit(
+    *,
+    description: str,
+    exec_start: str,
+    environment_file: str | None = None,
+    wants: tuple[str, ...] = (),
+    after: tuple[str, ...] = (),
+    restart: str = "on-failure",
+    start_limit_burst: int = 3,
+    start_limit_interval: int = 60,
+    timeout_start_sec: int = 15,
+    condition_path_exists: tuple[str, ...] = (),
+) -> str:
+    """Render a systemd `--user` unit whose shape CANNOT express the Tier-0 boot-network violation.
+
+    Structural guarantees (the whole point — a caller literally cannot render the unsafe shapes):
+      - Type is HARDCODED `simple` and is NOT a parameter. A Type=oneshot/notify unit blocks dependents
+        until it signals ready → that is the boot-block hole; it stays unreachable (chokepoint-1).
+      - A remote-touching dependency can only be Wants=/After=, NEVER Requires= (no Requires= param), so
+        a down brain can never cascade-fail this unit.
+      - There is NO ExecStartPre parameter → no remote probe can run before start. The sanctioned boot
+        re-resolve is the in-app async probe, never a unit-level wait (chokepoint-3). What the engine
+        CANNOT police is the ExecStart *content*; for a --user Type=simple unit an embedded remote-wait
+        loop is a self-hang of one service, not a boot-block, but the contract forbids it.
+      - Restart is ALWAYS bounded by StartLimitIntervalSec/StartLimitBurst (no restart storm) and
+        TimeoutStartSec is bounded ≤ 30s (chokepoint-2).
+    """
+    if not description or not exec_start:
+        raise ValueError("render_unit requires both description and exec_start")
+    if restart not in _RESTART_VALUES:
+        raise ValueError(f"unsupported Restart= value: {restart!r}")
+    if not 0 < timeout_start_sec <= _MAX_TIMEOUT_START_SEC:
+        raise ValueError(f"timeout_start_sec must be 1..{_MAX_TIMEOUT_START_SEC} (boot-safety chokepoint-2)")
+
+    unit = ["[Unit]", f"Description={description}"]
+    unit += [f"Wants={d}" for d in wants]            # Wants=, never Requires= — no cascade-fail
+    unit += [f"After={d}" for d in after]
+    unit += [f"ConditionPathExists={c}" for c in condition_path_exists]  # absent optional dep ⇒ clean skip
+    # StartLimit* live in [Unit] on modern systemd (moved from [Service]); bound the restart rate here.
+    unit += [f"StartLimitIntervalSec={start_limit_interval}", f"StartLimitBurst={start_limit_burst}"]
+
+    service = ["[Service]", "Type=simple", f"ExecStart={exec_start}"]
+    if environment_file is not None:
+        # '-' prefix: a missing env file is non-fatal — the unit still starts and the app fails soft on
+        # absent config, rather than the unit refusing to launch.
+        service.append(f"EnvironmentFile=-{environment_file}")
+    service += [f"Restart={restart}", f"TimeoutStartSec={timeout_start_sec}"]
+
+    install = ["[Install]", "WantedBy=default.target"]
+    return "\n".join(unit + [""] + service + [""] + install) + "\n"
+
+
+def write_unit(unit_dir: str, name: str, **kw: object) -> bool:
+    """Write <unit_dir>/<name>.service (caller supplies unit_dir, e.g. ~/.config/systemd/user)."""
+    fname = name if name.endswith(".service") else f"{name}.service"
+    return write_atomic(str(Path(unit_dir) / fname), render_unit(**kw), mode=0o644)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------------------------------- #
+# .desktop launcher writer (specced whole; called only in the full-host role, per the 3a/3b split)
+# --------------------------------------------------------------------------------------------------- #
+
+def render_desktop(
+    *,
+    name: str,
+    exec_cmd: str,
+    icon: str | None = None,
+    terminal: bool = False,
+    categories: tuple[str, ...] = (),
+) -> str:
+    """Render a freedesktop `.desktop` Application entry."""
+    if not name or not exec_cmd:
+        raise ValueError("render_desktop requires both name and exec_cmd")
+    lines = ["[Desktop Entry]", "Type=Application", f"Name={name}", f"Exec={exec_cmd}"]
+    if icon:
+        lines.append(f"Icon={icon}")
+    lines.append(f"Terminal={'true' if terminal else 'false'}")
+    if categories:
+        lines.append("Categories=" + ";".join(categories) + ";")  # trailing ';' per the spec
+    return "\n".join(lines) + "\n"
+
+
+def write_desktop(apps_dir: str, filename: str, **kw: object) -> bool:
+    """Write <apps_dir>/<filename>.desktop (caller supplies apps_dir, e.g. ~/.local/share/applications)."""
+    fname = filename if filename.endswith(".desktop") else f"{filename}.desktop"
+    return write_atomic(str(Path(apps_dir) / fname), render_desktop(**kw), mode=0o644)  # type: ignore[arg-type]
