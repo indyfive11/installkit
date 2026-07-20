@@ -140,6 +140,25 @@ def test_render_unit_condition_path_for_optional_dep():
     assert "ConditionPathExists=/etc/wireguard/wg0.conf" in u
 
 
+def test_render_unit_rejects_newline_injection_in_wants():
+    # the chokepoint is only real if a '\n' can't smuggle a raw Requires= back in
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x",
+                      wants=("network-online.target\nRequires=brain.service",))
+
+
+def test_render_unit_rejects_newline_injection_in_exec_start():
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x\nExecStartPre=/bin/ping brain")
+
+
+def test_render_unit_rejects_newline_in_description_and_after():
+    with pytest.raises(ValueError):
+        T.render_unit(description="d\nType=oneshot", exec_start="/bin/x")
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", after=("a\nRequires=b",))
+
+
 def test_write_unit_adds_service_suffix(tmp_path):
     T.write_unit(str(tmp_path), "aria", description="d", exec_start="/bin/x")
     assert (tmp_path / "aria.service").exists()

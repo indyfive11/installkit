@@ -45,6 +45,17 @@ __all__ = [
 ]
 
 
+def _no_newline(value: str, field: str) -> str:
+    """Reject a raw newline in any value bound for a newline-delimited Key=value grammar (.env, systemd
+    unit, .desktop). A '\\n'/'\\r' would let a caller smuggle a second directive onto its own line —
+    e.g. a `Requires=`/`ExecStartPre=` injected into a unit, defeating the render_unit chokepoint that
+    is supposed to make that shape UNEXPRESSIBLE. The guard is what makes "structurally impossible"
+    true rather than true-by-convention. Returns the value unchanged when clean."""
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"{field} contains a newline — would inject a second directive/line")
+    return value
+
+
 # --------------------------------------------------------------------------------------------------- #
 # Core: dumb substitution + atomic write
 # --------------------------------------------------------------------------------------------------- #
@@ -121,8 +132,7 @@ def _quote_env_value(v: str) -> str:
     '#', '=', and '$'. The rare value containing a single quote falls back to double-quotes with '\\' and
     '"' escaped (double-quoted dotenv values DO interpolate '${VAR}', but the satellite key set —
     tokens/IPs/ports/URLs/device-names — never contains '$')."""
-    if "\n" in v or "\r" in v:
-        raise ValueError("env value contains a newline — would break the KEY=value line")
+    _no_newline(v, "env value")  # a raw \n orphans the rest of the file (same guard as unit/desktop)
     if _ENV_BARE_OK.match(v):
         return v
     if "'" not in v:
@@ -189,6 +199,18 @@ def render_unit(
         raise ValueError(f"unsupported Restart= value: {restart!r}")
     if not 0 < timeout_start_sec <= _MAX_TIMEOUT_START_SEC:
         raise ValueError(f"timeout_start_sec must be 1..{_MAX_TIMEOUT_START_SEC} (boot-safety chokepoint-2)")
+    # Reject newlines in EVERY field that becomes a line — else a '\n' smuggles a raw Requires=/
+    # ExecStartPre= back into the section, reopening the shape the chokepoint forbids by omission.
+    _no_newline(description, "description")
+    _no_newline(exec_start, "exec_start")
+    if environment_file is not None:
+        _no_newline(environment_file, "environment_file")
+    for d in wants:
+        _no_newline(d, "wants[]")
+    for d in after:
+        _no_newline(d, "after[]")
+    for c in condition_path_exists:
+        _no_newline(c, "condition_path_exists[]")
 
     unit = ["[Unit]", f"Description={description}"]
     unit += [f"Wants={d}" for d in wants]            # Wants=, never Requires= — no cascade-fail
@@ -229,6 +251,13 @@ def render_desktop(
     """Render a freedesktop `.desktop` Application entry."""
     if not name or not exec_cmd:
         raise ValueError("render_desktop requires both name and exec_cmd")
+    # Same newline guard: a '\n' in exec_cmd injects a second Exec= line, etc.
+    _no_newline(name, "name")
+    _no_newline(exec_cmd, "exec_cmd")
+    if icon:
+        _no_newline(icon, "icon")
+    for cat in categories:
+        _no_newline(cat, "categories[]")
     lines = ["[Desktop Entry]", "Type=Application", f"Name={name}", f"Exec={exec_cmd}"]
     if icon:
         lines.append(f"Icon={icon}")
