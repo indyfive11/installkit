@@ -109,9 +109,119 @@ def test_render_unit_never_emits_requires():
 
 def test_render_unit_bounds_restart_and_timeout():
     u = T.render_unit(description="d", exec_start="/bin/x")
-    assert "StartLimitIntervalSec=60" in u
-    assert "StartLimitBurst=3" in u
+    assert "StartLimitIntervalSec=600" in u
+    assert "StartLimitBurst=5" in u
     assert "TimeoutStartSec=15" in u
+
+
+def test_render_unit_always_emits_restart_sec():
+    # chokepoint-4. An OMITTED RestartSec is not a neutral default: systemd falls back to
+    # DefaultRestartUSec (100ms) from box-local user.conf, so the unit's boot-safety behaviour would
+    # vary per machine. There must be no render path that leaves it out.
+    assert "RestartSec=15" in T.render_unit(description="d", exec_start="/bin/x")
+    assert "RestartSec=" in T.render_unit(description="d", exec_start="/bin/x", restart="always")
+    assert "RestartSec=" in T.render_unit(description="d", exec_start="/bin/x", restart="no")
+
+
+def test_render_unit_rejects_sub_second_restart_pacing():
+    # The storm is UNEXPRESSIBLE, not merely discouraged: at 100ms pacing a unit that fails instantly
+    # at boot burns StartLimitBurst in a fraction of a second and latches `failed` until a human runs
+    # `reset-failed`.
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            T.render_unit(description="d", exec_start="/bin/x", restart_sec=bad)
+
+
+def test_render_unit_rejects_restart_pacing_that_never_recovers():
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", restart_sec=3601)
+
+
+def test_render_unit_working_directory_is_expressible_and_precedes_exec_start():
+    # Without this parameter a caller whose ExecStart needs a cwd is pushed into
+    # `/bin/sh -c 'cd … && exec …'`, reintroducing the wrapper/PATH failure class direct-exec kills.
+    u = T.render_unit(description="d", exec_start="python main.py", working_directory="/opt/app")
+    assert "WorkingDirectory=/opt/app" in u
+    assert u.index("WorkingDirectory=") < u.index("ExecStart=")
+
+
+def test_render_unit_omits_working_directory_when_unset():
+    assert "WorkingDirectory=" not in T.render_unit(description="d", exec_start="/bin/x")
+
+
+def test_render_unit_rejects_newline_injection_in_working_directory():
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x",
+                      working_directory="/opt/app\nExecStartPre=/bin/curl http://x")
+
+
+def test_render_unit_can_express_a_real_satellite_unit():
+    # The regression this whole change exists for: the renderer could not express its one intended
+    # consumer (a voice satellite execing the venv interpreter from the project root, pacing restarts
+    # slowly enough to survive a cold-boot race with the user sound stack).
+    u = T.render_unit(
+        description="Aria voice satellite",
+        exec_start="/opt/app/.venv/bin/python main.py",
+        working_directory="/opt/app",
+        wants=("pipewire.service",),
+        after=("pipewire.service",),
+        restart_sec=15,
+    )
+    assert "WorkingDirectory=/opt/app" in u
+    assert "RestartSec=15" in u
+    assert "Requires=" not in u          # still a chokepoint
+    assert "ExecStartPre" not in u
+
+
+def test_render_unit_rejects_relative_working_directory():
+    # Renders as valid-looking text; systemd rejects it at LOAD (LoadState=bad-setting, directive
+    # dropped). Verified with `systemd-analyze --user verify`: "WorkingDirectory= path is not absolute".
+    # The mirror of the newline guard — newlines make the text wrong, this makes text that is right and
+    # dead on arrival, which no directive-comparing test can see.
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", working_directory="relative/path")
+    # `~` is a SPECIAL VALUE (the user's home), not a prefix. Measured: `WorkingDirectory=~` loads,
+    # `WorkingDirectory=~/somedir` is bad-setting — and `~/somedir` is what a caller provisioning into a
+    # home-relative root naturally reaches for, so it is the spelling most likely to ship broken.
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", working_directory="~/somedir")
+    assert "WorkingDirectory=~" in T.render_unit(description="d", exec_start="/bin/x",
+                                                 working_directory="~")
+
+
+def test_render_unit_restart_no_skips_the_vacuous_restart_guards():
+    # Under Restart=no there is no restart and StartLimit* is inert, so chokepoint-5 has nothing to guard.
+    # Enforcing it would make the caller pass a meaningless burst — a lie about restart behaviour — to
+    # express a shape that was already safe. `no` is in _RESTART_VALUES, so contract and guard must agree.
+    u = T.render_unit(description="d", exec_start="/bin/x", restart="no", start_limit_burst=1)
+    assert "Restart=no" in u
+    assert "RestartSec=" in u  # still never omitted — the guarantee is "no render path leaves it out"
+
+
+def test_render_unit_rejects_restart_sec_at_or_above_the_limit_window():
+    # chokepoint: with restart_sec >= start_limit_interval every retry lands OUTSIDE the window, the
+    # burst counter never accumulates, and the rate limiter can never engage — so "Restart is bounded by
+    # StartLimit*" would be false. Unbounded-slow is benign for boot safety but the guarantee must be true.
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", restart_sec=60, start_limit_interval=60)
+
+
+def test_render_unit_rejects_a_latch_window_too_short_to_survive_a_cold_start():
+    # chokepoint-5, and the reason the DEFAULTS moved: the caller who passes nothing must get the safe
+    # artifact. restart_sec=5 x (burst 3 - 1) = 10s of tolerance would latch `failed` long before a slow
+    # sound stack finishes coming up — those were the old defaults, and they are now unrenderable.
+    with pytest.raises(ValueError):
+        T.render_unit(description="d", exec_start="/bin/x", restart_sec=5, start_limit_burst=3)
+
+
+def test_render_unit_defaults_alone_survive_a_cold_start_race():
+    # The whole point of a chokepoint: no arguments, safe artifact. A caller who already knew the right
+    # numbers would not need one.
+    u = T.render_unit(description="d", exec_start="/bin/x")
+    got = dict(l.split("=", 1) for l in u.splitlines() if "=" in l and not l.startswith("["))
+    window = int(got["RestartSec"]) * (int(got["StartLimitBurst"]) - 1)
+    assert window >= T._MIN_LATCH_WINDOW_SEC
+    assert int(got["RestartSec"]) < int(got["StartLimitIntervalSec"])
 
 
 def test_render_unit_rejects_unbounded_timeout():
