@@ -236,7 +236,11 @@ def render_unit(
 
     The defaults are the ones a unit racing a slow start-dependency needs, not the smallest ones that pass
     validation: an unparameterised render must be the safe artifact, because a caller who already knows the
-    right numbers does not need a chokepoint.
+    right numbers does not need a chokepoint. They sit EXACTLY on the chokepoint-5 floor (15 × 4 = 60s), so
+    the guard has no margin and tuning either value *down* on its own is refused. That is deliberate — the
+    floor is the safety line, not a suggestion — and faster restarts stay expressible by widening the
+    burst instead: `restart_sec=5, start_limit_burst=13` is also 60s and renders fine. A caller on hardware
+    with no slow start-dependency is not stuck; they just have to say so explicitly.
     """
     if not description or not exec_start:
         raise ValueError("render_unit requires both description and exec_start")
