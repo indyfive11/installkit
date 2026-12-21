@@ -12,6 +12,12 @@ dependency to reach these helpers.
   resolution, and an elevate-aware install command builder.
 - **`hardware`** — one-shot hardware detection that **returns** values (never writes config): the GPU probe
   reports the vendor triple `amd | nvidia | none`.
+- **`templating`** — the artifact engine: render + atomic, mode-safe writers for `.env`, systemd units and
+  `.desktop` files. The unit renderers are a structural boot-safety chokepoint (a hard dependency, a mount path,
+  a pre/post action or a retrying job cannot be expressed), and `plan_writes` / `plan_text` / `apply_plan` give
+  a preview-then-apply diff: planning reads, only applying writes.
+- **`secrets`** — the token engine: `ensure_tokens` (mint when absent) and `require_tokens` (fail loud, never mint
+  a secret a server has not heard of).
 
 ## Invariants
 

@@ -18,8 +18,10 @@ vendor-pin is active):
   - hardware   — one-shot hardware detection that RETURNS values (never writes config); the GPU probe
                  reports the vendor triple `amd | nvidia | none` needed for the STT split.
   - templating — the artifact engine (A.4): render + atomic/mode-safe writers for `.env` / systemd
-                 `--user` unit / `.desktop`. The unit renderer is the structural boot-safety chokepoint
-                 (no Type=/Requires=/ExecStartPre → the Tier-0 boot-network violation is unexpressible).
+                 `--user` unit / `.desktop`, plus Type=oneshot jobs and their timers under the same structural
+                 boot-safety rules, and a plan diff (plan_writes reads, apply_plan writes). The unit renderers
+                 are the structural boot-safety chokepoint (no Requires=, no ExecStartPre, no mount path, no
+                 retrying job → the boot-network violation is unexpressible).
   - secrets    — the token engine (A.5): ensure_tokens (authority: mint-when-absent) vs require_tokens
                  (consumer/satellite: fail-loud, never mint a shared secret the server never heard of).
 """

@@ -27,9 +27,13 @@ the caller's mapping (portability SOP: no bare constants in shared code).
 """
 from __future__ import annotations
 
+import difflib
+import hashlib
 import os
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 
@@ -42,6 +46,15 @@ __all__ = [
     "write_unit",
     "render_desktop",
     "write_desktop",
+    "render_oneshot",
+    "write_oneshot",
+    "render_timer",
+    "write_timer",
+    "PlannedWrite",
+    "PlanRefused",
+    "plan_writes",
+    "plan_text",
+    "apply_plan",
 ]
 
 
@@ -323,6 +336,375 @@ def write_unit(unit_dir: str, name: str, **kw: object) -> bool:
     fname = name if name.endswith(".service") else f"{name}.service"
     return write_atomic(str(Path(unit_dir) / fname), render_unit(**kw), mode=0o644)  # type: ignore[arg-type]
 
+
+# --------------------------------------------------------------------------------------------------- #
+# Timer-driven jobs: Type=oneshot services and their timers, with the boot-safety rules the real units forced
+# --------------------------------------------------------------------------------------------------- #
+#
+# WHY THIS SECTION EXISTS (the gap list, read off 49 real units — 34 user-scope, 15 system-scope): every one of
+# their 25 services is Type=oneshot but one; every one of their 24 timers is WantedBy=timers.target and none is
+# WantedBy=default.target; their TimeoutStartSec runs to 43200 where render_unit caps at 30; and they use seventeen
+# directives render_unit cannot emit (OnBootSec, OnUnitActiveSec, OnUnitInactiveSec, OnCalendar, AccuracySec,
+# RandomizedDelaySec, Persistent, Unit, Environment, Nice, IOSchedulingClass, IOSchedulingPriority, Documentation,
+# UnsetEnvironment, SuccessExitStatus, ConditionPathIsMountPoint, RequiresMountsFor). render_unit stays as it is:
+# it renders a user daemon. What follows renders a JOB.
+#
+# THE RULES THE RENDERER ENFORCES — fail-closed: a refused shape raises ValueError and nothing is emitted. They
+# encode the fleet rulebook's boot-safety rule (R15: no hard boot dependency; no mount that can wedge boot; a unit
+# that touches a remote host tries once, for ten seconds at most, and never loops) and the plan's D3 limits:
+#   A. NO HARD DEPENDENCY. Wants=/After= are the only dependency directives with parameters here. Requires=,
+#      Requisite=, BindsTo=, PartOf=, ConsistsOf= and RequiresMountsFor= are unexpressible: another unit that is
+#      down or failed can never keep this one from starting, and nothing here can pull a mount into the boot path.
+#   B. NO MOUNT THAT CAN WEDGE BOOT. Every path-taking directive (WorkingDirectory=, EnvironmentFile=,
+#      ConditionPathExists=) is REFUSED under a mount root (/mnt, /media, /run/media, /net, /misc, /automount):
+#      systemd adds RequiresMountsFor= for every such path, a dependency this renderer can neither see nor bound.
+#      ConditionPathIsMountPoint= is unexpressible for the same reason. Keep job paths on a local filesystem.
+#   C. NO RETRY LOOP. A job is rendered with Restart=no, always. (render_unit keeps its bounded restarts: that is
+#      a daemon, not a job pulled in at boot.)
+#   D. ONE TRY, TEN SECONDS. A job declared `touches_remote=True` that is ALSO pulled in at boot (wanted by
+#      default.target, multi-user.target or graphical.target; a timer with OnBootSec= pulls its job in the same
+#      way, so the job's timeout must be set for that too) gets TimeoutStartSec <= 10 s and nothing larger.
+#      The declaration is the caller's to make; the bound is the renderer's to keep.
+#   E. NOTHING BEFORE OR AFTER ExecStart. ExecStartPre=, ExecStartPost= and ExecCondition= have no parameter:
+#      no probe of anything runs before the job (the hole render_unit already closes for daemons).
+#   F. Persistent= IS FALSE BY DEFAULT and is refused on a monotonic timer: catch-up belongs to calendar jobs.
+#   G. ONE TRIGGER SHAPE PER TIMER: OnCalendar= alone, or the monotonic keys together.
+#   H. NO NEWLINE through any field (a '\n' would put a forbidden directive on a line of its own).
+
+_MOUNT_ROOTS = ("/mnt/", "/media/", "/run/media/", "/net/", "/misc/", "/automount/")
+_BOOT_TARGETS = ("default.target", "multi-user.target", "graphical.target")
+_MAX_REMOTE_BOOT_TIMEOUT_SEC = 10
+_MAX_ONESHOT_TIMEOUT_SEC = 86400
+_IO_CLASSES = ("realtime", "best-effort", "idle", "none")
+_ENV_ENTRY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EXIT_STATUS_RE = re.compile(r"^(?:[0-9]+|[A-Z][A-Z0-9]*)$")     # an exit code or a signal name (systemd.exec(5))
+_TARGET_RE = re.compile(r"^[A-Za-z0-9@._\\-]+\.target$")
+# A systemd duration: bare seconds ("90"), one unit ("2min", "1m"), or several terms ("1h 30min").
+# (systemd.time(7): "m" is minutes too — the real units write AccuracySec=1m, RandomizedDelaySec=15m.)
+_DURATION_RE = re.compile(r"^(?:[0-9]+(?:ms|us|min|h|d|w|m|s)?)(?: [0-9]+(?:ms|us|min|h|d|w|m|s)?)*$")
+
+
+def _guard_job_path(value: str, field: str) -> None:
+    """Rule B and rule H for one path-taking value. `~` (the bare home) and %h/%t/%d specifiers are local by
+    construction and pass; a leading '-' is the EnvironmentFile prefix this renderer adds itself."""
+    _no_newline(value, field)
+    if value.startswith(_MOUNT_ROOTS):
+        raise ValueError(f"{field}={value!r} lies under a mount root (boot-safety rule B): systemd adds a mount "
+                         f"dependency for every such path, and an absent mount there wedges the job (and, pulled in "
+                         f"at boot, the boot). Keep job paths on a local filesystem.")
+    if value.startswith("-"):
+        raise ValueError(f"{field} must not start with '-': the optional-file prefix is the renderer's to add")
+
+
+def render_oneshot(
+    *,
+    description: str,
+    exec_start: str,
+    working_directory: str | None = None,
+    environment_file: str | None = None,
+    environment: tuple[str, ...] = (),
+    wants: tuple[str, ...] = (),
+    after: tuple[str, ...] = (),
+    condition_path_exists: tuple[str, ...] = (),
+    documentation: tuple[str, ...] = (),
+    nice: int | None = None,
+    ioscheduling_class: str | None = None,
+    success_exit_status: tuple[str, ...] = (),
+    unset_environment: tuple[str, ...] = (),
+    remain_after_exit: bool = False,
+    timeout_start_sec: int = 600,
+    touches_remote: bool = False,
+    pulled_in_at_boot: bool = False,
+    wanted_by: str | None = None,
+) -> str:
+    """Render a Type=oneshot job unit — the service a timer triggers — under rules A–H (see the section header).
+
+    `wanted_by` is normally None: a timer-triggered job has no [Install] section, exactly like the 24 real ones.
+    A job that IS wanted by a boot target (or whose timer has OnBootSec= — pass `pulled_in_at_boot=True`) and is
+    declared `touches_remote=True` is bounded to TimeoutStartSec <= 10 (rule D). Nothing here can express a
+    dependency on another unit's health, a mount, a retry, or a pre/post action; those are not omissions.
+    """
+    if not description or not exec_start:
+        raise ValueError("render_oneshot requires both description and exec_start")
+    _no_newline(description, "description")
+    _no_newline(exec_start, "exec_start")
+    if working_directory is not None:
+        _guard_job_path(working_directory, "working_directory")
+    if environment_file is not None:
+        _guard_job_path(environment_file, "environment_file")
+    for e in environment:
+        _no_newline(e, "environment[]")
+        if not _ENV_ENTRY_RE.match(e):
+            raise ValueError(f"environment[] entries are KEY=value, got {e!r}")
+    for d in wants:
+        _no_newline(d, "wants[]")
+    for d in after:
+        _no_newline(d, "after[]")
+    for c in condition_path_exists:
+        _guard_job_path(c, "condition_path_exists[]")
+    for d in documentation:
+        _no_newline(d, "documentation[]")
+    if nice is not None and not -20 <= nice <= 19:
+        raise ValueError(f"nice must be -20..19, got {nice!r}")
+    if ioscheduling_class is not None and ioscheduling_class not in _IO_CLASSES:
+        raise ValueError(f"ioscheduling_class must be one of {_IO_CLASSES}, got {ioscheduling_class!r}")
+    for s in success_exit_status:
+        _no_newline(s, "success_exit_status[]")
+        if not _EXIT_STATUS_RE.match(s):
+            raise ValueError(f"success_exit_status[] entries are exit codes or signal names, got {s!r}")
+    for u in unset_environment:
+        _no_newline(u, "unset_environment[]")
+        if not _IDENT_RE.match(u):
+            raise ValueError(f"unset_environment[] entries are variable names, got {u!r}")
+    if not 0 < timeout_start_sec <= _MAX_ONESHOT_TIMEOUT_SEC:
+        raise ValueError(f"timeout_start_sec must be 1..{_MAX_ONESHOT_TIMEOUT_SEC}")
+    if wanted_by is not None:
+        _no_newline(wanted_by, "wanted_by")
+        if not _TARGET_RE.match(wanted_by):
+            raise ValueError(f"wanted_by must be a target name like timers.target, got {wanted_by!r}")
+    at_boot = pulled_in_at_boot or (wanted_by in _BOOT_TARGETS)
+    if touches_remote and at_boot and timeout_start_sec > _MAX_REMOTE_BOOT_TIMEOUT_SEC:
+        raise ValueError(f"a job that touches a remote host and is pulled in at boot gets TimeoutStartSec <= "
+                         f"{_MAX_REMOTE_BOOT_TIMEOUT_SEC}s (boot-safety rule D: one try, ten seconds, no loop); "
+                         f"got {timeout_start_sec}s")
+
+    unit = ["[Unit]", f"Description={description}"]
+    unit += [f"Documentation={d}" for d in documentation]
+    unit += [f"Wants={d}" for d in wants]            # rule A: Wants=/After= only
+    unit += [f"After={d}" for d in after]
+    unit += [f"ConditionPathExists={c}" for c in condition_path_exists]
+
+    service = ["[Service]", "Type=oneshot"]
+    if remain_after_exit:
+        service.append("RemainAfterExit=yes")
+    if working_directory is not None:
+        service.append(f"WorkingDirectory={working_directory}")
+    if nice is not None:
+        service.append(f"Nice={nice}")
+    if ioscheduling_class is not None:
+        service.append(f"IOSchedulingClass={ioscheduling_class}")
+    service.append(f"ExecStart={exec_start}")
+    if environment_file is not None:
+        service.append(f"EnvironmentFile=-{environment_file}")   # absent env file is non-fatal
+    service += [f"Environment={e}" for e in environment]
+    if success_exit_status:
+        service.append("SuccessExitStatus=" + " ".join(success_exit_status))
+    if unset_environment:
+        service.append("UnsetEnvironment=" + " ".join(unset_environment))
+    service += [f"TimeoutStartSec={timeout_start_sec}", "Restart=no"]   # rule C: never a retry loop
+
+    out = unit + [""] + service
+    if wanted_by is not None:
+        out += ["", "[Install]", f"WantedBy={wanted_by}"]
+    return "\n".join(out) + "\n"
+
+
+def render_timer(
+    *,
+    description: str,
+    on_boot_sec: str | None = None,
+    on_unit_active_sec: str | None = None,
+    on_unit_inactive_sec: str | None = None,
+    on_calendar: str | None = None,
+    accuracy_sec: str | None = None,
+    randomized_delay_sec: str | None = None,
+    persistent: bool = False,
+    unit: str | None = None,
+) -> str:
+    """Render the `.timer` that triggers a render_oneshot job — under rules F, G, H.
+
+    Exactly one trigger shape: `on_calendar` alone, or any of the monotonic keys (`on_boot_sec`,
+    `on_unit_active_sec`, `on_unit_inactive_sec`). Durations are systemd's own spelling ("90", "2min", "1h 30min").
+    `Persistent` is written on every timer and is false unless a calendar timer asks for catch-up (rule F). The
+    [Install] section is always WantedBy=timers.target — the shape of all 24 real timers.
+    """
+    if not description:
+        raise ValueError("render_timer requires a description")
+    _no_newline(description, "description")
+    for name, v in (("on_boot_sec", on_boot_sec), ("on_unit_active_sec", on_unit_active_sec),
+                    ("on_unit_inactive_sec", on_unit_inactive_sec), ("accuracy_sec", accuracy_sec),
+                    ("randomized_delay_sec", randomized_delay_sec)):
+        if v is not None:
+            _no_newline(v, name)
+            if not _DURATION_RE.match(v):
+                raise ValueError(f"{name} must be a systemd duration like '90', '2min' or '1h 30min', got {v!r}")
+    monotonic = [k for k, v in (("OnBootSec", on_boot_sec), ("OnUnitActiveSec", on_unit_active_sec),
+                                ("OnUnitInactiveSec", on_unit_inactive_sec)) if v is not None]
+    if on_calendar is not None:
+        _no_newline(on_calendar, "on_calendar")
+        if not on_calendar.strip() or on_calendar.startswith("-"):
+            raise ValueError("on_calendar must be a calendar expression like '*-*-* 02:30:00'")
+        if monotonic:
+            raise ValueError("a timer has ONE trigger shape: OnCalendar= alone, or the monotonic keys "
+                             f"(got OnCalendar= and {'+'.join(monotonic)}) — rule G")
+    elif not monotonic:
+        raise ValueError("a timer needs a trigger: on_calendar, or one of on_boot_sec / on_unit_active_sec / "
+                         "on_unit_inactive_sec")
+    if persistent and on_calendar is None:
+        raise ValueError("persistent needs on_calendar: catch-up belongs to calendar jobs, systemd ignores "
+                         "Persistent= on a monotonic timer (rule F)")
+    if unit is not None:
+        _no_newline(unit, "unit")
+        if not unit.endswith(".service") or unit.startswith("-"):
+            raise ValueError(f"unit must name a .service, got {unit!r}")
+
+    head = ["[Unit]", f"Description={description}"]
+    timer = ["[Timer]"]
+    if on_calendar is not None:
+        timer.append(f"OnCalendar={on_calendar}")
+    else:
+        if on_boot_sec is not None:
+            timer.append(f"OnBootSec={on_boot_sec}")
+        if on_unit_active_sec is not None:
+            timer.append(f"OnUnitActiveSec={on_unit_active_sec}")
+        if on_unit_inactive_sec is not None:
+            timer.append(f"OnUnitInactiveSec={on_unit_inactive_sec}")
+    if accuracy_sec is not None:
+        timer.append(f"AccuracySec={accuracy_sec}")
+    if randomized_delay_sec is not None:
+        timer.append(f"RandomizedDelaySec={randomized_delay_sec}")
+    timer.append(f"Persistent={'true' if persistent else 'false'}")   # always written: never inherited
+    if unit is not None:
+        timer.append(f"Unit={unit}")
+    return "\n".join(head + [""] + timer + ["", "[Install]", "WantedBy=timers.target"]) + "\n"
+
+
+def write_oneshot(unit_dir: str, name: str, **kw: object) -> bool:
+    """Write <unit_dir>/<name>.service as a oneshot job (caller supplies unit_dir: the user unit dir, or a system
+    one for a system-scope job)."""
+    fname = name if name.endswith(".service") else f"{name}.service"
+    return write_atomic(str(Path(unit_dir) / fname), render_oneshot(**kw), mode=0o644)  # type: ignore[arg-type]
+
+
+def write_timer(unit_dir: str, name: str, **kw: object) -> bool:
+    """Write <unit_dir>/<name>.timer. `unit` defaults to the same-stem .service, as systemd itself would."""
+    fname = name if name.endswith(".timer") else f"{name}.timer"
+    kw.setdefault("unit", fname[:-len(".timer")] + ".service")
+    return write_atomic(str(Path(unit_dir) / fname), render_timer(**kw), mode=0o644)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------------------------------- #
+# Preview-then-apply: the plan diff. plan_writes READS and returns; apply_plan writes, only through write_atomic.
+# --------------------------------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class PlannedWrite:
+    """One file the plan would touch.
+    action: 'create' (absent target) · 'replace' (differs) · 'unchanged' (byte-identical: apply writes nothing)
+            · 'refuse' (the target is a symlink, or its parent is one: writing would go THROUGH the link)."""
+    path: str
+    action: str
+    mode: int
+    new_sha256: str
+    old_sha256: str | None = None
+    reason: str = ""
+
+
+class PlanRefused(ValueError):
+    """apply_plan refused the whole plan before writing anything (one refused entry is enough)."""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _as_bytes(content: str | bytes) -> bytes:
+    return content.encode("utf-8") if isinstance(content, str) else content
+
+
+def _through_symlink(path: Path) -> str | None:
+    """The symlink that a write to `path` would go through, or None. Checked on the target itself and on every
+    parent that exists (a linked directory is the same hazard)."""
+    p = path
+    while True:
+        if p.is_symlink():
+            return str(p)
+        if p.parent == p:
+            return None
+        p = p.parent
+
+
+def plan_writes(files: Mapping[str, tuple[str | bytes, int]]) -> list[PlannedWrite]:
+    """Render a set of files against the current state and RETURN the plan. Writes nothing.
+
+    `files` maps an absolute path to (content, mode). Every entry is read, hashed and class; a target reached
+    through a symlink is planned as 'refuse' rather than silently followed (cp -p follows it and writes through
+    the link: the accident a pre-flight exists to prevent). The caller shows the plan (see plan_text); only
+    apply_plan writes, and it refuses the whole plan if any entry is 'refuse'."""
+    plan: list[PlannedWrite] = []
+    for path in sorted(files):
+        content, mode = files[path]
+        new = _as_bytes(content)
+        link = _through_symlink(Path(path))
+        if link is not None:
+            plan.append(PlannedWrite(path, "refuse", mode, _sha256(new), None, f"a symlink is in the way: {link}"))
+            continue
+        try:
+            old = Path(path).read_bytes()
+        except IsADirectoryError:
+            plan.append(PlannedWrite(path, "refuse", mode, _sha256(new), None, "the target is a directory"))
+            continue
+        except OSError:
+            plan.append(PlannedWrite(path, "create", mode, _sha256(new), None))      # absent (or unreadable: treated as absent)
+            continue
+        if old == new:
+            plan.append(PlannedWrite(path, "unchanged", mode, _sha256(new), _sha256(old)))
+        else:
+            plan.append(PlannedWrite(path, "replace", mode, _sha256(new), _sha256(old)))
+    return plan
+
+
+def plan_text(plan: Sequence[PlannedWrite], contents: Mapping[str, tuple[str | bytes, int]] | None = None, *, context: int = 2) -> str:
+    """The plan as text a human reads before applying: one line per file, and a unified diff for every text file
+    that would be replaced. `contents` is the same mapping given to plan_writes (needed for the diff bodies);
+    without it only the header lines are produced."""
+    out = []
+    for w in plan:
+        if w.action == "refuse":
+            out.append(f"REFUSE    {w.path}  ({w.reason})")
+        elif w.action == "create":
+            out.append(f"CREATE    {w.path}  mode {w.mode:04o}  sha256 {w.new_sha256[:16]}")
+        elif w.action == "unchanged":
+            out.append(f"UNCHANGED {w.path}  sha256 {w.new_sha256[:16]}")
+        else:
+            out.append(f"REPLACE   {w.path}  mode {w.mode:04o}  sha256 {w.old_sha256[:16] if w.old_sha256 else '-'} -> {w.new_sha256[:16]}")
+    if contents is None:
+        return "\n".join(out) + ("\n" if out else "")
+    for w in plan:
+        if w.action != "replace" or w.path not in contents:
+            continue
+        try:
+            old_text = Path(w.path).read_text(encoding="utf-8").splitlines(keepends=True)
+            new_text = _as_bytes(contents[w.path][0]).decode("utf-8").splitlines(keepends=True)
+        except (UnicodeDecodeError, OSError):
+            continue
+        out.append("".join(difflib.unified_diff(old_text, new_text, fromfile=w.path, tofile=w.path + " (planned)", n=context)).rstrip("\n"))
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def apply_plan(plan: Sequence[PlannedWrite], contents: Mapping[str, tuple[str | bytes, int]], *, dry_run: bool = False) -> dict[str, bool]:
+    """Apply a plan made by plan_writes. Returns {path: changed} for every entry that is not 'refuse'.
+
+    THE PRE-FLIGHT IS THE WHOLE PLAN: if ANY entry is 'refuse', nothing at all is written and PlanRefused is
+    raised — a guard whose job is to not damage the box must not half-apply first. 'unchanged' entries are not
+    written (write_atomic would agree, but not touching them at all is the invariant the provisioner measures:
+    a second apply makes ZERO writes). `dry_run=True` writes nothing and returns what WOULD change.
+    This is the ONLY writer in this module that takes a plan; it writes through write_atomic and nothing else."""
+    refused = [w for w in plan if w.action == "refuse"]
+    if refused:
+        raise PlanRefused("nothing written: " + "; ".join(f"{w.path}: {w.reason}" for w in refused))
+    result: dict[str, bool] = {}
+    for w in plan:
+        if w.action == "unchanged":
+            result[w.path] = False
+            continue
+        content, mode = contents[w.path]
+        if dry_run:
+            result[w.path] = True
+        else:
+            result[w.path] = write_atomic(w.path, content, mode=mode)
+    return result
 
 # --------------------------------------------------------------------------------------------------- #
 # .desktop launcher writer (specced whole; called only in the full-host role, per the 3a/3b split)
